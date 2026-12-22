@@ -1,0 +1,352 @@
+- name: Query Ubuntu and Microsoft Defender information
+  hosts: all
+  become: yes
+  gather_facts: no
+  strategy: linear
+  ignore_unreachable: yes
+
+  vars:
+    # Remote commands stop after 30 seconds, followed by a 5-second kill grace.
+    # The controller interrupts each query action after 45 seconds.
+    report_command_timeout: 30
+    report_task_timeout: 45
+    mdatp_report_directory: /etc/ansible/automation/mdatp
+    mdatp_report_file: /etc/ansible/automation/mdatp/mdatp_report.csv
+
+  tasks:
+    - name: Query the computer hostname
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - --kill-after=5s
+          - "{{ report_command_timeout | string }}s"
+          - hostname
+          - --short
+      timeout: "{{ report_task_timeout | int }}"
+      # Continue reporting even when the controller interrupts a query.
+      ignore_errors: yes
+      register: computer_name_query
+      changed_when: false
+      failed_when: false
+
+    - name: Record whether the computer responded
+      ansible.builtin.set_fact:
+        report_query_succeeded: >-
+          {{
+            not (computer_name_query.unreachable | default(false))
+            and (computer_name_query.rc | default(1)) == 0
+            and
+            (
+              computer_name_query.stdout
+              | default('')
+              | trim
+              | length
+            ) > 0
+          }}
+
+    - name: Query the Linux operating system
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - --kill-after=5s
+          - "{{ report_command_timeout | string }}s"
+          - /usr/bin/lsb_release
+          - -ds
+      timeout: "{{ report_task_timeout | int }}"
+      # Continue reporting even when the controller interrupts a query.
+      ignore_errors: yes
+      register: linux_os_query
+      changed_when: false
+      failed_when: false
+      when: report_query_succeeded
+
+    - name: Query the last non-root logged-in user
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - --kill-after=5s
+          - "{{ report_command_timeout | string }}s"
+          - /bin/sh
+          - -c
+          - >-
+            last -w | awk '$1 != "root" && $1 != "reboot" && $1 != "wtmp" {print $1; exit}'
+      timeout: "{{ report_task_timeout | int }}"
+      # Continue reporting even when the controller interrupts a query.
+      ignore_errors: yes
+      register: current_user_query
+      changed_when: false
+      failed_when: false
+      when: report_query_succeeded
+
+    - name: Query Microsoft Defender health
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - --kill-after=5s
+          - "{{ report_command_timeout | string }}s"
+          - mdatp
+          - health
+      timeout: "{{ report_task_timeout | int }}"
+      # Continue reporting even when the controller interrupts a query.
+      ignore_errors: yes
+      register: mdatp_health_query
+      changed_when: false
+      failed_when: false
+      when: report_query_succeeded
+
+    - name: Prepare values for the CSV report
+      ansible.builtin.set_fact:
+        report_computer_name: >-
+          {{
+            computer_name_query.stdout
+            | trim
+          }}
+        report_linux_os: >-
+          {{
+            (linux_os_query.stdout if (linux_os_query.rc | default(1)) == 0 else '')
+            | default('Unknown', true)
+            | trim
+            | regex_replace('^"|"$', '')
+          }}
+        report_linux_os_group: >-
+          {{
+            (
+              (linux_os_query.stdout if (linux_os_query.rc | default(1)) == 0 else '')
+              | default('')
+              | regex_search(
+                  '[A-Za-z]+[ ]+[0-9]+[.][0-9]+'
+                )
+            )
+            | default('Unknown', true)
+          }}
+        report_current_user: >-
+          {{
+            (current_user_query.stdout if (current_user_query.rc | default(1)) == 0 else '')
+            | default('Unknown', true)
+            | trim
+          }}
+        report_health_query_status: >-
+          {% if mdatp_health_query.unreachable | default(false) %}
+          Unreachable
+          {% elif (mdatp_health_query.rc | default(-1)) in [124, 137] %}
+          Timed out
+          {% elif (mdatp_health_query.rc | default(-1)) == 0 %}
+          Success
+          {% else %}
+          Failed or interrupted
+          {% endif %}
+        report_mdatp_managed: >-
+          {{
+            (
+              mdatp_health_lines
+              | default([])
+              | select('match', '^licensed[ ]*:')
+              | list
+              | first
+              | default('Unknown', true)
+            )
+            | regex_replace('^[^:]+:[ ]*', '')
+            | trim
+          }}
+        report_definitions_updated: >-
+          {{
+            (
+              mdatp_health_lines
+              | default([])
+              | select(
+                  'match',
+                  '^definitions_updated[ ]*:'
+                )
+              | list
+              | first
+              | default('Unknown', true)
+            )
+            | regex_replace('^[^:]+:[ ]*', '')
+            | trim
+          }}
+      vars:
+        mdatp_health_lines: >-
+          {{
+            (mdatp_health_query.stdout_lines | default([]))
+            if (mdatp_health_query.rc | default(1)) == 0
+            else []
+          }}
+      when: report_query_succeeded
+
+    - name: Initialize the successful computer list
+      ansible.builtin.set_fact:
+        mdatp_report_hosts: []
+      run_once: yes
+
+    - name: Add successfully queried computers to the report
+      ansible.builtin.set_fact:
+        mdatp_report_hosts: >-
+          {{
+            mdatp_report_hosts + [item]
+          }}
+      loop: "{{ ansible_play_hosts | sort }}"
+      loop_control:
+        label: "{{ item }}"
+      when:
+        - hostvars[item].report_query_succeeded | default(false)
+      run_once: yes
+
+    - name: Initialize Linux OS counts
+      ansible.builtin.set_fact:
+        linux_os_counts: {}
+      run_once: yes
+
+    - name: Count computers by base Linux OS version
+      ansible.builtin.set_fact:
+        linux_os_counts: >-
+          {{
+            linux_os_counts
+            | combine({
+                linux_os_name:
+                (
+                  linux_os_counts[linux_os_name]
+                  | default(0)
+                  | int
+                ) + 1
+              })
+          }}
+      vars:
+        linux_os_name: >-
+          {{
+            hostvars[item].report_linux_os_group
+            | default('Unknown', true)
+          }}
+      loop: "{{ mdatp_report_hosts }}"
+      loop_control:
+        label: "{{ linux_os_name }}"
+      run_once: yes
+
+    - name: Initialize unmanaged Defender client list
+      ansible.builtin.set_fact:
+        unmanaged_mdatp_clients: []
+      run_once: yes
+
+    - name: Add unmanaged computers to the Defender client list
+      ansible.builtin.set_fact:
+        unmanaged_mdatp_clients: >-
+          {{
+            unmanaged_mdatp_clients
+            + [hostvars[item].report_computer_name]
+          }}
+      loop: "{{ mdatp_report_hosts }}"
+      loop_control:
+        label: "{{ hostvars[item].report_computer_name }}"
+      when:
+        - >-
+          (
+            hostvars[item].report_mdatp_managed
+            | default('Unknown', true)
+            | string
+            | lower
+          ) == 'false'
+      run_once: yes
+
+    - name: Initialize unknown Defender client list
+      ansible.builtin.set_fact:
+        unknown_mdatp_clients: []
+      run_once: yes
+
+    - name: Record computers with unknown Defender license status
+      ansible.builtin.set_fact:
+        unknown_mdatp_clients: >-
+          {{ unknown_mdatp_clients + [
+               hostvars[item].report_computer_name
+               ~ ' (' ~ (hostvars[item].report_health_query_status | trim) ~ ')'
+             ] }}
+      loop: "{{ mdatp_report_hosts }}"
+      loop_control:
+        label: "{{ hostvars[item].report_computer_name }}"
+      when: >-
+        (hostvars[item].report_mdatp_managed | string | trim | lower)
+        not in ['true', 'false']
+      run_once: yes
+
+    - name: Create the MDATP report directory
+      ansible.builtin.file:
+        path: "{{ mdatp_report_directory }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      delegate_to: localhost
+      run_once: yes
+      become: yes
+
+    - name: Create the Microsoft Defender CSV report
+      ansible.builtin.copy:
+        dest: "{{ mdatp_report_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          "Computer Name","Linux OS","Current User","MDATP Licensed?","Last Definition Update","Defender Query Status"
+          {% for host in mdatp_report_hosts -%}
+          "{{ hostvars[host].report_computer_name | replace('"', '""') }}","{{ hostvars[host].report_linux_os | replace('"', '""') }}","{{ hostvars[host].report_current_user | replace('"', '""') }}","{{ hostvars[host].report_mdatp_managed | replace('"', '""') }}","{{ hostvars[host].report_definitions_updated | replace('"', '""') }}","{{ hostvars[host].report_health_query_status | trim | replace('"', '""') }}"
+          {% endfor -%}
+      delegate_to: localhost
+      run_once: yes
+      become: yes
+
+    - name: Email the Microsoft Defender CSV report
+      community.general.mail:
+        host: smtp.outlook.com
+        port: 25
+        from: email@outlook.com
+        to:
+          - email@outlook.com
+        subject: >-
+          Ubuntu Microsoft Defender Weekly Status Report as of
+          {{ lookup('ansible.builtin.pipe', 'date "+%m/%d/%Y @ %I:%M %p"') }}
+        body: |
+          The Ubuntu Microsoft Defender status report is attached.
+
+          Linux OS totals:
+          {% for os_name, os_count in linux_os_counts | dictsort -%}
+          - {{ os_name }}: {{ os_count }}
+          {% endfor %}
+
+          Total computers successfully queried: {{ mdatp_report_hosts | length }}
+
+          Defender endpoints reporting licensed=false: {{ unmanaged_mdatp_clients | length }}
+          {% for computer_name in unmanaged_mdatp_clients | sort %}
+          - {{ computer_name }}
+          {% else %}
+          - None
+          {% endfor %}
+
+          Unknown Defender license status: {{ unknown_mdatp_clients | length }}
+          {% for computer_name in unknown_mdatp_clients | sort %}
+          - {{ computer_name }}
+          {% else %}
+          - None
+          {% endfor %}
+
+          Hosts whose hostname query failed or timed out were excluded.
+          Other query failures are retained with Unknown values.
+          The licensed field reports licensing, not management enrollment.
+        attach:
+          - "{{ mdatp_report_file }}"
+      delegate_to: localhost
+      run_once: yes
+      become: yes
+
+    - name: Delete the CSV report after successful email delivery
+      ansible.builtin.file:
+        path: "{{ mdatp_report_file }}"
+        state: absent
+      delegate_to: localhost
+      run_once: yes
+      become: yes
+
+    - name: Show final result
+      ansible.builtin.debug:
+        msg: >-
+          Microsoft Defender information was collected for
+          {{ mdatp_report_hosts | length }} computers and emailed to
+          email@outlook.com. The temporary CSV report was deleted.
+      run_once: yes
